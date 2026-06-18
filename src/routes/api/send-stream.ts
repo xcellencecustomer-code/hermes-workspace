@@ -20,6 +20,7 @@ import { getChatMode } from '../../server/gateway-capabilities'
 import { appendLocalMessage, ensureLocalSession, getLocalMessages, touchLocalSession } from '../../server/local-session-store'
 import { getDiscoveredModels, getLocalProviderDef } from '../../server/local-provider-discovery'
 import { openaiChat } from '../../server/openai-compat-api'
+import { resolveConfiguredOpenAIProvider } from '../../server/configured-openai-provider'
 import { streamResponses } from '../../server/responses-api'
 import { selectPortableConversationHistory } from '../../server/portable-history'
 import {
@@ -321,53 +322,86 @@ export const Route = createFileRoute('/api/send-stream')({
           )
         }
 
-        // Resolve session key
+        // Determine direct/portable routing before resolving a gateway session.
+        // Resolving "new" through the dashboard first creates an unwanted
+        // api-* gateway session even when the request ultimately goes directly
+        // to Ollama Cloud or another configured OpenAI-compatible provider.
+        let chatMode = getChatMode()
+        let localBaseUrl: string | undefined
+        let directApiKey: string | undefined
+        const requestModel = typeof body.model === 'string' ? body.model : ''
+        let bareModel = requestModel.includes('/')
+          ? requestModel.split('/').slice(1).join('/')
+          : requestModel
+        if (requestModel) {
+          const configuredProvider =
+            resolveConfiguredOpenAIProvider(requestModel)
+          if (configuredProvider) {
+            chatMode = 'portable'
+            localBaseUrl = configuredProvider.baseUrl
+            directApiKey = configuredProvider.apiKey
+            bareModel = configuredProvider.model
+          } else {
+            const discoveredModels = getDiscoveredModels()
+            const localMatch = discoveredModels.find(
+              (model) =>
+                model.id === requestModel || model.id === bareModel,
+            )
+            if (localMatch) {
+              const providerDef = getLocalProviderDef(localMatch.provider)
+              if (providerDef) {
+                chatMode = 'portable'
+                localBaseUrl = providerDef.baseUrl
+                directApiKey = providerDef.apiKey
+              }
+            }
+          }
+        }
+
+        // Resolve session key. Portable bootstrap sessions stay entirely local;
+        // existing concrete IDs are reused without touching the dashboard.
         let sessionKey: string
         let resolvedFriendlyId: string
-        try {
-          const resolved = await resolveSessionKey({
-            rawSessionKey,
-            friendlyId: requestedFriendlyId,
-            defaultKey: 'main',
-          })
-          sessionKey = resolved.sessionKey
-          resolvedFriendlyId = resolved.sessionKey
-        } catch (err) {
-          const errorMsg = normalizeClaudeErrorMessage(err)
-          if (errorMsg === 'session not found') {
+        const bootstrapSession =
+          !rawSessionKey ||
+          rawSessionKey === 'new' ||
+          rawSessionKey === 'main'
+        if (chatMode === 'portable') {
+          sessionKey = bootstrapSession
+            ? crypto.randomUUID()
+            : rawSessionKey
+          resolvedFriendlyId =
+            requestedFriendlyId && requestedFriendlyId !== 'new'
+              ? requestedFriendlyId
+              : sessionKey
+        } else {
+          try {
+            const resolved = await resolveSessionKey({
+              rawSessionKey,
+              friendlyId: requestedFriendlyId,
+              defaultKey: 'main',
+            })
+            sessionKey = resolved.sessionKey
+            resolvedFriendlyId = resolved.sessionKey
+          } catch (err) {
+            const errorMsg = normalizeClaudeErrorMessage(err)
+            if (errorMsg === 'session not found') {
+              return new Response(
+                JSON.stringify({ ok: false, error: 'session not found' }),
+                {
+                  status: 404,
+                  headers: { 'Content-Type': 'application/json' },
+                },
+              )
+            }
             return new Response(
-              JSON.stringify({ ok: false, error: 'session not found' }),
+              JSON.stringify({ ok: false, error: errorMsg }),
               {
-                status: 404,
+                status: 500,
                 headers: { 'Content-Type': 'application/json' },
               },
             )
           }
-          return new Response(JSON.stringify({ ok: false, error: errorMsg }), {
-            status: 500,
-            headers: { 'Content-Type': 'application/json' },
-          })
-        }
-
-        // Check if the selected model is a local provider model — force portable + direct routing
-        let chatMode = getChatMode()
-        let localBaseUrl: string | undefined
-        const requestModel = typeof body.model === 'string' ? body.model : ''
-        const bareModel = requestModel.includes('/') ? requestModel.split('/').slice(1).join('/') : requestModel
-        if (requestModel) {
-          const discoveredModels = getDiscoveredModels()
-          const localMatch = discoveredModels.find((m) => m.id === requestModel || m.id === bareModel)
-          if (localMatch) {
-            const providerDef = getLocalProviderDef(localMatch.provider)
-            if (providerDef) {
-              chatMode = 'portable'
-              localBaseUrl = providerDef.baseUrl
-            }
-          }
-        }
-        if (chatMode === 'portable' && sessionKey === 'new') {
-          sessionKey = crypto.randomUUID()
-          resolvedFriendlyId = sessionKey
         }
 
         const workspaceScope = await loadWorkspaceCatalog().catch(() => null)
@@ -763,10 +797,17 @@ export const Route = createFileRoute('/api/send-stream')({
                       typeof body.temperature === 'number'
                         ? body.temperature
                         : undefined,
+                    maxTokens:
+                      typeof body.maxTokens === 'number'
+                        ? body.maxTokens
+                        : localBaseUrl
+                          ? 2048
+                          : undefined,
                     signal: abortController.signal,
                     stream: true,
                     sessionId: portableSessionKey,
                     baseUrl: localBaseUrl,
+                    apiKey: directApiKey,
                   })
 
                   let thinking = ''

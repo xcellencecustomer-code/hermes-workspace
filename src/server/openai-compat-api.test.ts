@@ -73,6 +73,33 @@ describe('openaiChat', () => {
     expect(headers['X-Hermes-Session-Id']).toBe('workspace-session-2')
     expect(headers['X-Claude-Session-Id']).toBe('workspace-session-2')
   })
+
+  it('uses the direct provider key without Hermes session headers', async () => {
+    process.env.HERMES_API_TOKEN = 'gateway-token'
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await openaiChat([{ role: 'user', content: 'hello' }], {
+      model: 'kimi-k2.6',
+      baseUrl: 'https://ollama.com/v1',
+      apiKey: 'ollama-cloud-token',
+      sessionId: 'local-session',
+      maxTokens: 2048,
+    })
+
+    const request = fetchMock.mock.calls[0]?.[1] as RequestInit
+    const headers = request.headers as Record<string, string>
+    const body = JSON.parse(String(request.body)) as Record<string, unknown>
+    expect(headers.Authorization).toBe('Bearer ollama-cloud-token')
+    expect(headers['X-Hermes-Session-Id']).toBeUndefined()
+    expect(headers['X-Claude-Session-Id']).toBeUndefined()
+    expect(body.max_tokens).toBe(2048)
+  })
 })
 
 describe('parseOpenAIStream', () => {

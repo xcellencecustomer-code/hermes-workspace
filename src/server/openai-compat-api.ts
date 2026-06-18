@@ -87,10 +87,13 @@ export type OpenAIChatOptions = {
   model?: string
   stream?: boolean
   temperature?: number
+  maxTokens?: number
   signal?: AbortSignal
   sessionId?: string
   /** Override the base URL (e.g. for local providers). Bypasses gateway. */
   baseUrl?: string
+  /** Provider credential used only with a direct baseUrl override. */
+  apiKey?: string
 }
 
 type OpenAIChatRequest = {
@@ -101,6 +104,7 @@ type OpenAIChatRequest = {
   }>
   stream: boolean
   temperature?: number
+  max_tokens?: number
 }
 
 type OpenAIChatCompletionResponse = {
@@ -124,6 +128,7 @@ export async function buildRequestBody(
     messages,
     stream: options.stream === true,
     temperature: options.temperature,
+    max_tokens: options.maxTokens,
   }
 }
 
@@ -279,7 +284,7 @@ export async function openaiChat(
   options: OpenAIChatOptions = {},
 ): Promise<string | AsyncGenerator<StreamChunkType, void, void>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  const bearer = getBearerToken()
+  const bearer = options.baseUrl ? options.apiKey ?? '' : getBearerToken()
   if (bearer) {
     headers['Authorization'] = `Bearer ${bearer}`
   }
@@ -287,7 +292,7 @@ export async function openaiChat(
   // If the gateway requires auth, _check_auth has already validated the
   // bearer above; when it does not, dropping these headers forces Hermes
   // Agent to derive a fresh api-* session from each message payload.
-  if (options.sessionId) {
+  if (options.sessionId && !options.baseUrl) {
     headers['X-Hermes-Session-Id'] = options.sessionId
     // Back-compat for older/Claude-compatible adapters that still look for
     // the pre-Hermes header name.  Hermes Agent ignores this alias.
